@@ -1,6 +1,6 @@
 # Word Garden
 
-**[Play Word Garden](https://claude.ai/artifact/Kvqf8KeuKL9fKHnsh9Nq9C)** (private preview: opens only for the owner, signed in to Claude, unless it's shared. Recording, printing and offline play are off in the preview.)
+**[Play Word Garden](https://neil293.github.io/word-garden/)**
 
 A calm sight word game for children up to Year 2, made with remedial and neurodivergent learners in mind. Each word learnt grows a plant.
 
