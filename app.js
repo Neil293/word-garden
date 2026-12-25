@@ -8,7 +8,7 @@ const REST_DAYS = [0, 1, 2, 4, 7, 14];           // days before a word comes bac
 const STAGES = ['Not planted yet', 'Sprout', 'Leaves', 'Bud', 'Flower', 'Full bloom'];
 const DEFAULTS = { font: 'andika', size: 'normal', space: 'normal', tint: 'cream', voice: true, effects: true,
   buzz: true, move: true, round: 'full', visit: 3, speed: 0.8,
-  pup: true, shadows: 'new', path: 'normal' };
+  pup: true, shadows: 'new', path: 'normal', cheer: true };
 
 // Inside a preview frame the browser blocks printing, the microphone and sharing, so those buttons are hidden.
 const FRAMED = (() => { try { return window.self !== window.top; } catch (e) { return true; } })();
@@ -47,7 +47,7 @@ let data = { players: [], now: null };
 try { data = JSON.parse(localStorage.getItem('word-garden')) || data; } catch (e) {}
 const save = () => { try { localStorage.setItem('word-garden', JSON.stringify(data)); } catch (e) {} };
 const player = () => data.players.find(p => p.id === data.now);
-const set = () => Object.assign({}, DEFAULTS, player() && player().set);
+const set = () => { const o = Object.assign({}, DEFAULTS, player() && player().set); if (o.speed > 0.8) o.speed = 0.8; return o; };
 function addPlayer(name) {
   const p = { id: Date.now().toString(36), name, set: {}, words: {} };
   data.players.push(p); data.now = p.id; save();
@@ -83,17 +83,48 @@ async function keepClip(key, blob) {
 }
 
 /* ---------- sound: only ever one thing at a time ---------- */
+// voice/voice.mp3 holds every spoken clip end to end; window.VOICE says where each one is.
 let playing = null, turn = 0, ac = null;
+const packed = fetch('voice/voice.mp3').then(r => r.ok ? r.arrayBuffer() : null).catch(() => null);
+const decoded = new Map();
+function audio() {
+  if (!ac) {
+    ac = new (window.AudioContext || window.webkitAudioContext)();
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+  }
+  if (ac.state !== 'running') ac.resume().catch(() => {});
+  return ac;
+}
+// Tablets only allow sound after a touch, so wake it on every tap.
+['pointerdown', 'pointerup', 'keydown'].forEach(n => window.addEventListener(n, () => { try { audio(); } catch (e) {} }, true));
 function hush() {
   turn++;
-  if (playing) { playing.pause(); playing = null; }
+  if (playing) { const stop = playing; playing = null; stop(); }
   if (window.speechSynthesis) speechSynthesis.cancel();
+}
+function playBuffer(buf) {
+  return new Promise(ok => {
+    const n = audio().createBufferSource(); n.buffer = buf; n.connect(ac.destination);
+    const t = setTimeout(end, buf.duration * 1000 + 800); let over = false;
+    function end() { if (over) return; over = true; clearTimeout(t); try { n.stop(); } catch (e) {} ok(true); }
+    n.onended = end; playing = end; n.start();
+  });
 }
 function playBlob(blob) {
   return new Promise(ok => {
-    const url = URL.createObjectURL(blob), a = new Audio(url), end = () => { URL.revokeObjectURL(url); ok(); };
-    playing = a; a.onended = a.onerror = a.onpause = end; a.play().catch(end);
+    const url = URL.createObjectURL(blob), a = new Audio(url);
+    const end = () => { a.pause(); URL.revokeObjectURL(url); ok(); };
+    playing = end; a.onended = a.onerror = end; a.play().catch(end);
   });
+}
+async function clipBuffer(key) {
+  const at = (set().speed < 0.8 && window.VOICE[key + '~']) || window.VOICE[key];
+  if (!at) return null;
+  if (!decoded.has(at)) {
+    const all = await packed; if (!all) return null;
+    try { decoded.set(at, await audio().decodeAudioData(all.slice(at[0], at[0] + at[1]))); } catch (e) { return null; }
+  }
+  return decoded.get(at);
 }
 function bestVoice() {
   const vs = window.speechSynthesis ? speechSynthesis.getVoices() : [];
@@ -111,24 +142,33 @@ function speak(text) {
     speechSynthesis.speak(u);
   });
 }
-// Each item is { clip, text }. A grown-up's recording wins over the device voice.
+// Order: a grown-up's recording, then the built-in voice, then the device's voice.
 async function hear(...items) {
   hush(); const mine = turn;
   if (!set().voice) return;
   await wait(60);
-  for (const it of items) {
+  for (const it of items.filter(Boolean)) {
     if (mine !== turn) return;
-    if (it.clip && clips.has(it.clip)) await playBlob(clips.get(it.clip)); else await speak(it.text);
+    if (it.pause) { await wait(it.pause); continue; }
+    if (clips.has(it.clip)) await playBlob(clips.get(it.clip));
+    else {
+      const buf = await clipBuffer(it.clip); if (mine !== turn) return;
+      if (buf) await playBuffer(buf); else await speak(it.text);
+    }
     if (mine === turn) await wait(250);
   }
 }
 const aWord = w => ({ clip: 'word:' + w.w, text: w.speak || w.w });
-const aSound = id => ({ clip: 'sound:' + id, text: 'like in ' + SOUNDS[id].key });
-const aSentence = w => ({ text: w.sentence.replace(/[\[\]]/g, '') });
+const aSound = id => ({ clip: 'sound:' + id, text: 'like in the word ' + SOUNDS[id].key });
+const aSentence = w => ({ clip: 'sent:' + w.w, text: w.sentence.replace(/[\[\]]/g, '') });
+const aSay = id => ({ clip: 'say:' + id, text: window.PHRASES[id] });
+// Kind words about what the child did. Turned off with "Cheering on".
+let cheers = 0;
+const praise = (...ids) => { const id = ids[cheers++ % ids.length]; return { text: window.PHRASES[id], say: set().cheer && [{ pause: 450 }, aSay(id)] || [] }; };
 function tone(freqs, len) {
   if (!set().effects) return;
   try {
-    ac = ac || new (window.AudioContext || window.webkitAudioContext)(); ac.resume();
+    audio();
     freqs.forEach((f, i) => {
       const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime + i * 0.13;
       o.type = 'sine'; o.frequency.setValueAtTime(f, t);
@@ -201,13 +241,13 @@ function players() {
   const form = h('form', { onsubmit: e => {
     e.preventDefault(); const n = input.value.trim();
     if (!n) { err.textContent = 'Type a nickname first.'; input.focus(); return; }
-    addPlayer(n); home();
+    addPlayer(n); home(); hear(aSay('hello'));
   } }, h('label', { for: 'nick' }, h('b', {}, data.players.length ? 'New garden' : 'What is your nickname?')),
     h('div', { class: 'row' }, input, h('button', { class: 'btn go', type: 'submit' }, 'Start')), err,
     h('p', { class: 'note' }, 'Use a nickname, not a full name. It stays on this device.'));
   show(h('div', { class: 'top' }), title('Word Garden'),
     h('div', { class: 'panel' }, data.players.length > 0 && h('div', {}, h('p', {}, 'Who is playing?'), h('div', { class: 'row' },
-      data.players.map(p => btn(p.name, () => { data.now = p.id; save(); home(); }, '', 'people')))), form));
+      data.players.map(p => btn(p.name, () => { data.now = p.id; save(); home(); hear(aSay('hello')); }, '', 'people')))), form));
 }
 
 /* ---------- choosing words ---------- */
@@ -255,7 +295,7 @@ function step(g) {
   next.hidden = true; next.style.display = 'none';
   const ctx = { g, w: g.w, stage, tell: t => { say.textContent = t; },
     done: t => { say.textContent = t || ''; next.hidden = false; next.style.display = ''; skip.style.visibility = 'hidden'; next.focus({ preventScroll: true }); },
-    miss: () => { g.misses++; say.textContent = 'Let’s look again.'; } };
+    miss: () => { g.misses++; const p = praise('again1', 'again2'); say.textContent = p.text; hear(...p.say.slice(1), aWord(g.w)); } };
   show(h('div', { class: 'top' }, btn('Garden', home, 'quiet', 'home'),
       visit && h('span', {}, `Word ${visit.used.length} of ${visit.total}`)),
     h('ol', { class: 'strip', 'aria-label': 'Steps' }, g.names.map((n, i) =>
@@ -274,16 +314,16 @@ function keyWord(id) {
 function colourWord(w) { return w.parts.map(([g, , odd]) => odd ? h('span', { class: 'odd' }, g) : g); }
 
 function meet(ctx) {
-  const { w } = ctx, tip = h('p', { class: 'ask', 'aria-live': 'polite' }), tapped = new Set();
+  const { w } = ctx, tip = h('p', { class: 'ask', 'aria-live': 'polite' }), tapped = new Set(); let cheered = false;
   tip.append(w.parts.length > 1 ? 'Tap each piece.' : 'Tap the piece.');
   const pieces = h('div', { class: 'row mid' }, w.parts.map(([g, id, odd], i) => h('div', { class: 'piece' },
     h('button', { class: 'tile' + (odd ? ' oddt' : ''), type: 'button', 'aria-label': `${g}, like in ${SOUNDS[id].key}${odd ? ', tricky part' : ''}`, onclick: () => {
       tip.replaceChildren(h('b', {}, g), keyWord(id)); hear(aSound(id));
-      tapped.add(i); if (tapped.size === w.parts.length) ctx.done('');
+      tapped.add(i); if (tapped.size === w.parts.length && !cheered) { cheered = true; const p = praise('meet1', 'meet2'); ctx.done(p.text); hear(aSound(id), aWord(w), ...p.say); }
     } }, g), h('small', {}, odd ? 'tricky' : ''))));
   put(ctx, h('h2', { class: 'big', tabindex: '-1' }, colourWord(w)),
     h('div', { class: 'row mid' }, replay(w), btn('Sentence', () => hear(aSentence(w)), '', 'ear')), pieces, tip);
-  hear(aWord(w));
+  hear(aSay('meet'), aWord(w), { pause: 300 }, aSay('tap'));
 }
 
 /* tracing */
@@ -324,7 +364,7 @@ function trace(ctx) {
   function endStroke() {
     ink.p.style.opacity = 1; ink.p.style.strokeDasharray = 'none'; buzz(25); n++;
     if (n < strokes.length) return begin();
-    dot.remove(); chime(); ctx.done('You traced it.'); hear(aWord(w));
+    dot.remove(); chime(); const p = auto ? { text: window.PHRASES.trace0, say: [{ pause: 450 }, aSay('trace0')] } : praise('trace1', 'trace2'); ctx.done(p.text); hear(...p.say, aWord(w));
   }
   function reach(pt) {
     const m = svg.getScreenCTM(), tol = set().path === 'wide' ? Math.max(24, 38 / m.a) : Math.max(17, 27 / m.a); let best = -1;
@@ -346,7 +386,7 @@ function trace(ctx) {
     for (let i = 1; i <= k; i++) if (reach({ x: from.x + (p.x - from.x) * i / k, y: from.y + (p.y - from.y) * i / k })) { down = false; break; }
   });
   ['pointerup', 'pointercancel'].forEach(t => svg.addEventListener(t, () => { down = false; }));
-  begin(); ctx.tell('Start at the purple dot. You can lift your finger.'); hear(aWord(w));
+  begin(); ctx.tell('Start at the purple dot. You can lift your finger.'); hear(aSay('trace'), aWord(w));
 }
 
 function build(ctx) {
@@ -365,7 +405,7 @@ function build(ctx) {
   function choose(t, el) {
     if (n >= w.parts.length) return;
     if (t.g !== w.parts[n][0]) {
-      ctx.miss(); hear(aWord(w));
+      ctx.miss();
       const right = [...tray.children].find(x => x.textContent === w.parts[n][0]);
       if (right) right.classList.add('hint');
       if (o !== 'off' && !slots[n].firstChild) slots[n].append(ghost(w.parts[n][0]));
@@ -374,7 +414,7 @@ function build(ctx) {
     slots[n].textContent = t.g; slots[n].classList.add('full'); slots[n].setAttribute('aria-label', t.g);
     el.remove(); buzz(15); const id = w.parts[n][1]; n++;
     [...tray.children].forEach(x => x.classList.remove('hint'));
-    if (n === w.parts.length) { tray.replaceChildren(); chime(); ctx.done('You built it.'); hear(aSound(id), aWord(w)); }
+    if (n === w.parts.length) { tray.replaceChildren(); chime(); const p = praise('build1', 'build2'); ctx.done(p.text); hear({ pause: 450 }, aSound(id), aWord(w), ...p.say); }
     else { ctx.tell(''); hear(aSound(id)); const f = tray.querySelector('button'); if (f) f.focus({ preventScroll: true }); }
   }
   order.forEach(t => {
@@ -396,7 +436,7 @@ function build(ctx) {
     tray.append(el);
   });
   put(ctx, ask('Build the word.', replay(w)), slotRow, tray);
-  hear(aWord(w));
+  hear(aSay('build'), aWord(w));
 }
 
 function lookalikes(w) {
@@ -410,7 +450,7 @@ function choices(ctx, list, right) {
   let over = false;
   const row = h('div', { class: 'row mid' }, shuffle(list).map(x => h('button', { class: 'choice', type: 'button', onclick: e => {
     if (over) return;
-    if (x !== ctx.w.w) { ctx.miss(); e.currentTarget.classList.add('gone'); const f = [...row.children].find(b => !b.classList.contains('gone')); f.focus({ preventScroll: true }); hear(aWord(ctx.w)); return; }
+    if (x !== ctx.w.w) { ctx.miss(); e.currentTarget.classList.add('gone'); const f = [...row.children].find(b => !b.classList.contains('gone')); f.focus({ preventScroll: true }); return; }
     over = true; [...row.children].forEach(b => { if (b !== e.currentTarget) b.classList.add('gone'); });
     e.currentTarget.classList.add('yes'); buzz(15); chime(); right();
   } }, x)));
@@ -420,15 +460,15 @@ function find(ctx) {
   const { w } = ctx;
   put(ctx, ask('Listen. Find the word.', replay(w, 'Hear it again')),
     !set().voice && h('p', {}, 'Find: ', h('b', {}, w.w)) || '',
-    choices(ctx, [w.w, ...lookalikes(w)], () => { ctx.done('You found it.'); hear(aWord(w)); }));
-  hear(aWord(w));
+    choices(ctx, [w.w, ...lookalikes(w)], () => { const p = praise('find1', 'find2'); ctx.done(p.text); hear(...p.say, aWord(w)); }));
+  hear(aSay('find'), aWord(w));
 }
 function use(ctx) {
   const { w } = ctx, m = w.sentence.match(/^(.*)\[(.+)\](.*)$/), gap = h('span', { class: 'gap', 'aria-label': 'missing word' }, '\u00a0');
   put(ctx, h('div', { class: 'pic', 'aria-hidden': 'true' }, w.pic), h('h2', { class: 'sent', tabindex: '-1' }, m[1], gap, m[3]),
     btn('Hear it', () => hear(aSentence(w)), '', 'ear'),
-    choices(ctx, [w.w, w.not], () => { gap.textContent = w.w; gap.classList.add('full'); gap.removeAttribute('aria-label'); ctx.done('That fits.'); hear(aSentence(w)); }));
-  ctx.tell('Which word fits?'); hear(aSentence(w));
+    choices(ctx, [w.w, w.not], () => { gap.textContent = w.w; gap.classList.add('full'); gap.removeAttribute('aria-label'); const p = praise('use1', 'use2'); ctx.done(p.text); hear(...p.say, aSentence(w)); }));
+  ctx.tell('Which word fits?'); hear(aSay('use'), aSentence(w));
 }
 
 function wordDone(g) {
@@ -436,12 +476,14 @@ function wordDone(g) {
   finishWord(w, g.misses, g.skipped);
   const now = grown(w.w), p = plant(i, now); p.setAttribute('class', 'done-plant' + (now > before ? ' grow' : ''));
   const more = visit && visit.used.length < visit.total;
+  const p2 = now > before ? praise('grew1', 'grew2') : g.misses ? praise('kept') : praise('practised');
   const trick = set().pup && window.TRICKS[(player().words[w.w].seen + i) % window.TRICKS.length];
   show(h('div', { class: 'top' }), h('div', { class: 'stage' }, h('div', { class: 'row mid' }, p, trick && window.pupSvg(trick.id)), title(now > before ? `Your “${w.w}” plant grew.` : `You practised “${w.w}”.`),
-    trick && h('p', {}, set().move ? trick.text : 'Ollie is proud of you!'),
+    h('p', {}, p2.text), trick && h('p', {}, set().move ? trick.text : 'Ollie is proud of you!'),
     h('div', { class: 'row mid' }, more ? btn('Next word', nextWord, 'go', 'next') : btn('Finish', home, 'go', 'home')),
     h('p', {}, more ? `${visit.total - visit.used.length} more to go.` : 'All done for now.'),
     h('div', { class: 'row mid' }, extras(w), more && btn('Stop here', home, 'quiet', 'home'))));
+  hear(...p2.say, !more && visit && set().cheer && aSay('finish'));
 }
 
 /* ---------- extra ways to practise ---------- */
@@ -472,11 +514,10 @@ function beatIt(w) {
   } }, 'Tap'), msg);
 }
 function moveIt(w) {
-  const k = w.parts.length, list = [`Write “${w.w}” in the air with your finger.`, `Jump ${k === 1 ? 'once' : k + ' times'}: one for each sound.`,
-    `Write “${w.w}” on the table with your finger.`, `Clap the letters: ${[...w.w].join(', ')}.`, `Find something near you to point at. Say “${w.w}”.`, `Whisper “${w.w}”. Now say it in a big voice.`, `Squeeze your hands, then let go. Do it ${k === 1 ? 'once' : k + ' times'}: one for each sound.`];
-  let i = Math.random() * list.length | 0; const p = h('p', { class: 'sent', 'aria-live': 'polite' }, list[i]);
-  const show1 = () => hear({ text: list[i].replace(/[“”]/g, '') });
-  extraScreen(w, w.w, p, h('div', { class: 'row mid' }, btn('Hear it', show1, '', 'ear'), btn('A different one', () => { i = (i + 1) % list.length; p.textContent = list[i]; })));
+  const list = Object.keys(window.PHRASES).filter(k => k.startsWith('move'));
+  let i = Math.random() * list.length | 0; const p = h('p', { class: 'sent', 'aria-live': 'polite' }, window.PHRASES[list[i]]);
+  const show1 = () => hear(aSay(list[i]), aWord(w));
+  extraScreen(w, w.w, p, h('div', { class: 'row mid' }, btn('Hear it', show1, '', 'ear'), btn('A different one', () => { i = (i + 1) % list.length; p.textContent = window.PHRASES[list[i]]; show1(); })));
 }
 
 /* recording: the student's own voice is never saved */
@@ -525,8 +566,9 @@ function settings() {
     pick('Size', 'size', [['normal', 'Normal'], ['big', 'Big'], ['huge', 'Very big']]),
     pick('Space between letters', 'space', [['normal', 'Normal'], ['wide', 'Wide']]),
     pick('Colour', 'tint', [['cream', 'Cream'], ['white', 'White'], ['blue', 'Blue'], ['green', 'Green'], ['pink', 'Pink'], ['dark', 'Dark']]),
-    pick('Talking', 'voice', onoff, v => v && hear({ text: 'Talking is on.' })),
-    pick('Talking speed', 'speed', [[0.6, 'Slow'], [0.8, 'Medium'], [1, 'Normal']], () => hear({ text: 'I like jam and toast.' })),
+    pick('Talking', 'voice', onoff, v => v && hear(aSay('ready'))),
+    pick('Cheering on', 'cheer', onoff, v => v && hear(aSay('find1'))),
+    pick('Talking speed', 'speed', [[0.6, 'Slow'], [0.8, 'Normal']], () => hear(aSentence(byWord.and))),
     pick('Chimes and drum', 'effects', onoff, v => v && chime()),
     pick('Ollie the pup', 'pup', onoff),
     pick('Letter shadows when building', 'shadows', [['new', 'New words'], ['on', 'Always'], ['off', 'Off']]),
@@ -575,7 +617,7 @@ function reportSection(p) {
     h('div', { class: 'row' }, copy, share), msg);
 }
 function grownups() {
-  const p = player(), v = bestVoice();
+  const p = player();
   let sure = false; const wipe = btn(`Delete ${p.name}’s garden`, () => {
     if (!sure) { sure = true; wipe.lastChild.textContent = 'Press again to delete. This can’t be undone.'; return; }
     data.players = data.players.filter(x => x !== p); data.now = null; save(); home();
@@ -583,8 +625,8 @@ function grownups() {
   const date = t => new Date(t).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' });
   show(h('div', { class: 'top' }, btn('Garden', home, 'quiet', 'home')), title('For grown-ups'), h('div', { class: 'panel' }, reportSection(p),
     FRAMED && h('p', { class: 'note' }, 'Recording and printing are off in this preview. They work when the game runs from its own web address.'),
-    h('section', {}, h('h2', {}, 'Voice'), h('p', { class: 'note' }, window.speechSynthesis && v ? `This device reads words with the voice “${v.name}” (${v.lang}).` : 'No English voice was found on this device. Record the words below so students can hear them.'),
-      h('p', { class: 'note' }, 'Device voices can’t say single letter sounds properly, so the game says “like in sun” instead. Record the sounds below in your own voice and the game will use them.'),
+    h('section', {}, h('h2', {}, 'Voice'), h('p', { class: 'note' }, 'The game has its own built-in voice. It is computer-made, so have a listen before a child uses it.'),
+      h('p', { class: 'note' }, 'It says “like in the word sun” instead of the single sound. You can record the sounds and words in your own voice, and the game will use yours.'),
       !FRAMED && h('div', { class: 'row' }, btn('Record sounds', () => recorder('sounds'), '', 'mic'), btn('Record words', () => recorder('words'), '', 'mic'))),
     !FRAMED && h('section', {}, h('h2', {}, 'Cards to touch and make'), h('p', { class: 'note' }, 'Print tracing cards for sand, playdough or magnetic letters.'), btn('Print all 25 cards', () => printCards(WORDS), '', 'print')),
     h('section', {}, h('h2', {}, 'Every word'), h('p', { class: 'note' }, 'A word grows a stage when it’s finished with no wrong taps or skipped steps on or after its next date. Tracing isn’t marked.'),

@@ -36,11 +36,15 @@ To change or add words, edit `words.js`. The notes at the top explain each field
 
 ## Sound
 
-Words and sentences use the device's own voice, Australian if there is one. Device voices can't say single letter sounds properly, so the game says "like in sun" instead. In **Grown-ups > Record sounds**, an adult can record the pure sounds and the game will use those.
+The game has its own friendly built-in voice, so it sounds the same on every device and works offline. It gives short instructions, reads the words and sentences, and praises what the child did. **Cheering on** can be turned off in **My settings**, and there's a slow speed.
+
+The voice is computer-made with [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0 licence), using British pronunciation. It says "like in the word sun" rather than single sounds. In **Grown-ups > Record sounds** and **Record words**, an adult can record their own voice and the game will use that instead.
+
+`voice/voice.mp3` holds every clip and `voice/voice.js` says where each one starts. If you change words, sentences or phrases, the matching clips need to be made again. A word with no clip is read by the device's voice.
 
 ## Privacy
 
-Nicknames, progress and adult recordings stay in the browser on that device. Student recordings are never saved. Some device voices send text to the voice's maker to be read aloud; that text is only the game's words and sentences.
+Nicknames, progress and adult recordings stay in the browser on that device. Student recordings are never saved.
 
 ## Run it
 
